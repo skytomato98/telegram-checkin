@@ -1,0 +1,28 @@
+{
+  "upstream": "https://github.com/TDesktop-x64/tdesktop.git",
+  "base_commit": "0cf2411c664d14e67a2b8efbb092969162552aaf",
+  "base_tag": "v1.2.13",
+  "patch": "checkin-bridge.patch",
+  "patch_sha256": "83122d197edd395e4de15be0db43859d7f898ae37bca7c3a3f50015def253a8a",
+  "changed_files": [
+    "Telegram/CMakeLists.txt",
+    "Telegram/SourceFiles/AGENTS.md",
+    "Telegram/SourceFiles/api/api_authorizations.cpp",
+    "Telegram/SourceFiles/api/api_common.h",
+    "Telegram/SourceFiles/apiwrap.cpp",
+    "Telegram/SourceFiles/apiwrap.h",
+    "Telegram/SourceFiles/core/core_settings.cpp",
+    "Telegram/SourceFiles/inline_bots/bot_attach_web_view.cpp",
+    "Telegram/SourceFiles/integration/checkin_bridge.cpp",
+    "Telegram/SourceFiles/integration/checkin_bridge.h",
+    "Telegram/SourceFiles/main/main_session.cpp",
+    "Telegram/SourceFiles/settings/sections/settings_active_sessions.cpp",
+    "Telegram/SourceFiles/storage/file_upload.cpp",
+    "Telegram/SourceFiles/storage/file_upload.h",
+    "Telegram/SourceFiles/storage/localimageloader.cpp",
+    "Telegram/SourceFiles/storage/localimageloader.h",
+    "Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.cpp",
+    "Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.h",
+    "Telegram/cmake/checkin_cached_dependencies.cmake"
+  ]
+}

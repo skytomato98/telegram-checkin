@@ -1,0 +1,2574 @@
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index c5d62ca90d8de2179f1a3a01b65e9d9fd107735f..7afe3b0705b759b5c33231d181b4c3a0f99cdb20 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -134,6 +134,9 @@ nice_target_sources(Telegram ${src_loc}
+ PRIVATE
+     ${style_files}
+ 
++    integration/checkin_bridge.cpp
++    integration/checkin_bridge.h
++
+     api/api_attached_stickers.cpp
+     api/api_attached_stickers.h
+     api/api_authorizations.cpp
+diff --git a/Telegram/SourceFiles/AGENTS.md b/Telegram/SourceFiles/AGENTS.md
+index 0ed23fb4457ab4ad11651934bce4e7a3cbbbf9b1..fe7a98adb0b3de101e4504f4454a0edb00531bbc 100644
+--- a/Telegram/SourceFiles/AGENTS.md
++++ b/Telegram/SourceFiles/AGENTS.md
+@@ -24,6 +24,12 @@ This atlas divides Telegram Desktop's sources into named areas, ordered from fou
+ - Paths: `lib_tl/`
+ - Primitive TL types, boxed wrappers, readers and writers that the generated MTProto scheme builds on. It must not own transport or sessions.
+ 
++## Integrations
++
++### integration/checkin — local check-in bridge
++- Paths: `SourceFiles/integration/checkin_bridge*`
++- Authenticated loopback protocol 3 compatibility with telegram-checkin: session status, chat history, photo and text sending, device-page readiness, and Mini App bot-menu launch, window discovery and asynchronous script execution. Owns local socket lifetime, account- and bot-scoped launch readiness, window registration and pending evaluation results; account hooks only start and stop it, and Mini App panels publish lifecycle and navigation events.
++
+ ## Core
+ 
+ ### core — application lifetime and process-wide services
+diff --git a/Telegram/SourceFiles/api/api_authorizations.cpp b/Telegram/SourceFiles/api/api_authorizations.cpp
+index ed63b81173e76bd738aed4abc51910f1b58f0d3d..3a18a53e1dd57935693f50d422055c1ff2bba31a 100644
+--- a/Telegram/SourceFiles/api/api_authorizations.cpp
++++ b/Telegram/SourceFiles/api/api_authorizations.cpp
+@@ -139,6 +139,11 @@ void Authorizations::reload() {
+ 		_listChanges.fire({});
+ 	}).fail([=] {
+ 		_requestId = 0;
++		// Notify the sessions page that this attempt finished.  Without an
++		// event, an empty initial list leaves SessionsContent's loading flag on
++		// forever after a transient RPC/network failure.
++		_lastReceived = crl::now();
++		_listChanges.fire({});
+ 	}).send();
+ }
+ 
+diff --git a/Telegram/SourceFiles/api/api_common.h b/Telegram/SourceFiles/api/api_common.h
+index 5716d208d027db5f381ad51a1e24acd3323e3bdf..f2505ce322905b945d807e2bec15a83196afa54c 100644
+--- a/Telegram/SourceFiles/api/api_common.h
++++ b/Telegram/SourceFiles/api/api_common.h
+@@ -23,6 +23,7 @@ inline constexpr auto kScheduledUntilOnlineTimestamp = TimeId(0x7FFFFFFE);
+ [[nodiscard]] MTPSuggestedPost SuggestToMTP(SuggestOptions suggest);
+ 
+ struct SendOptions {
++	uint64 randomId = 0;
+ 	uint64 price = 0;
+ 	PeerData *sendAs = nullptr;
+ 	TimeId scheduled = 0;
+diff --git a/Telegram/SourceFiles/apiwrap.cpp b/Telegram/SourceFiles/apiwrap.cpp
+index 78d39d9fb198d594e04e319962d5b4e6717faae7..2fa92b465383f756ff61f4f263726815eeac8966 100644
+--- a/Telegram/SourceFiles/apiwrap.cpp
++++ b/Telegram/SourceFiles/apiwrap.cpp
+@@ -4496,17 +4496,93 @@ void ApiWrap::sendFile(
+ 	}));
+ }
+ 
++void ApiWrap::sendLocalPhoto(
++		not_null<PeerData*> peer,
++		const QString &filepath,
++		TextWithTags caption,
++		Fn<void(bool)> done,
++		uint64 randomId) {
++	auto action = SendAction(session().data().history(peer));
++	action.options.randomId = randomId;
++	const auto to = FileLoadTaskOptions(action);
++	_fileLoader->addTask(std::make_unique<FileLoadTask>(FileLoadTask::Args{
++		.session = &session(),
++		.filepath = filepath,
++		.content = QByteArray(),
++		.information = nullptr,
++		.videoCover = nullptr,
++		.type = SendMediaType::Photo,
++		.to = to,
++		.caption = std::move(caption),
++		.spoiler = false,
++		.album = nullptr,
++		.forceFile = false,
++		.sendLargePhotos = false,
++		.idOverride = 0,
++		.displayName = QString(),
++		.done = std::move(done),
++	}));
++}
++
++void ApiWrap::sendLocalText(
++		not_null<PeerData*> peer,
++		TextWithTags text,
++		Fn<void(bool)> done) {
++	if (text.text.trimmed().isEmpty()) {
++		if (done) {
++			done(false);
++		}
++		return;
++	}
++
++	const auto entities = Api::EntitiesToMTP(
++		_session,
++		TextUtilities::ConvertTextTagsToEntities(text.tags),
++		Api::ConvertOption::SkipLocal);
++	using Flag = MTPmessages_SendMessage::Flag;
++	const auto flags = entities.v.isEmpty() ? Flag(0) : Flag::f_entities;
++	request(MTPmessages_SendMessage(
++		MTP_flags(flags),
++		peer->input(),
++		MTPInputReplyTo(),
++		MTP_string(text.text),
++		MTP_long(base::RandomValue<uint64>()),
++		MTPReplyMarkup(),
++		entities,
++		MTP_int(0),
++		MTP_int(0),
++		MTP_inputPeerEmpty(),
++		MTPInputQuickReplyShortcut(),
++		MTP_long(0),
++		MTP_long(0),
++		MTPSuggestedPost(),
++		MTPInputRichMessage()
++	)).done([=](const MTPUpdates &updates) {
++		applyUpdates(updates);
++		if (done) {
++			done(true);
++		}
++	}).fail([=](const MTP::Error &) {
++		if (done) {
++			done(false);
++		}
++	}).handleFloodErrors().send();
++}
++
+ void ApiWrap::sendUploadedPhoto(
+ 		FullMsgId localId,
+ 		Api::RemoteFileInfo info,
+-		Api::SendOptions options) {
++		Api::SendOptions options,
++		Fn<void(bool)> done) {
+ 	if (const auto item = _session->data().message(localId)) {
+ 		const auto media = Api::PrepareUploadedPhoto(item, std::move(info));
+ 		if (const auto groupId = item->groupId()) {
+ 			uploadAlbumMedia(item, groupId, media);
+ 		} else {
+-			sendMedia(item, media, options);
++			sendMedia(item, media, options, std::move(done));
+ 		}
++	} else if (done) {
++		done(false);
+ 	}
+ }
+ 
+@@ -5388,7 +5464,9 @@ void ApiWrap::sendMedia(
+ 		return;
+ 	}
+ 
+-	const auto randomId = base::RandomValue<uint64>();
++	const auto randomId = options.randomId
++		? options.randomId
++		: base::RandomValue<uint64>();
+ 	_session->data().registerMessageRandomId(randomId, item->fullId());
+ 
+ 	sendMediaWithRandomId(item, media, options, randomId, std::move(done));
+diff --git a/Telegram/SourceFiles/apiwrap.h b/Telegram/SourceFiles/apiwrap.h
+index 3123b03e4688417e8d96bd2db87f9b930ea6e904..3821593e51835812e18d0dd08867cd206cdaffb6 100644
+--- a/Telegram/SourceFiles/apiwrap.h
++++ b/Telegram/SourceFiles/apiwrap.h
+@@ -385,6 +385,16 @@ public:
+ 		const QByteArray &fileContent,
+ 		SendMediaType type,
+ 		const SendAction &action);
++	void sendLocalPhoto(
++		not_null<PeerData*> peer,
++		const QString &filepath,
++		TextWithTags caption,
++		Fn<void(bool)> done = nullptr,
++		uint64 randomId = 0);
++	void sendLocalText(
++		not_null<PeerData*> peer,
++		TextWithTags text,
++		Fn<void(bool)> done = nullptr);
+ 
+ 	void editMedia(
+ 		Ui::PreparedList &&list,
+@@ -395,7 +405,8 @@ public:
+ 	void sendUploadedPhoto(
+ 		FullMsgId localId,
+ 		Api::RemoteFileInfo info,
+-		Api::SendOptions options);
++		Api::SendOptions options,
++		Fn<void(bool)> done = nullptr);
+ 	void sendUploadedDocument(
+ 		FullMsgId localId,
+ 		Api::RemoteFileInfo file,
+diff --git a/Telegram/SourceFiles/core/core_settings.cpp b/Telegram/SourceFiles/core/core_settings.cpp
+index 9acfda61e07a5e0d6ba3bade17299171b5c58177..1a6ce13851a0de0da41a345ae1e7fb423b598f22 100644
+--- a/Telegram/SourceFiles/core/core_settings.cpp
++++ b/Telegram/SourceFiles/core/core_settings.cpp
+@@ -21,6 +21,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "webrtc/webrtc_device_common.h"
+ #include "window/section_widget.h"
+ 
++#include <QtCore/QSysInfo>
++
+ namespace Core {
+ namespace {
+ 
+@@ -1596,7 +1598,7 @@ void Settings::setThirdColumnWidth(int width) {
+ 
+ QString Settings::deviceModel() const {
+ 	const auto custom = customDeviceModel();
+-	return custom.isEmpty() ? Platform::DeviceModelPretty() : custom;
++	return custom.isEmpty() ? QSysInfo::machineHostName() : custom;
+ }
+ 
+ rpl::producer<QString> Settings::deviceModelChanges() const {
+diff --git a/Telegram/SourceFiles/inline_bots/bot_attach_web_view.cpp b/Telegram/SourceFiles/inline_bots/bot_attach_web_view.cpp
+index aacc039d9e40558928bd7ab1181da6648f089514..e2a94f844ca17a4679b07a04cfd887f29472aa7f 100644
+--- a/Telegram/SourceFiles/inline_bots/bot_attach_web_view.cpp
++++ b/Telegram/SourceFiles/inline_bots/bot_attach_web_view.cpp
+@@ -1526,6 +1526,9 @@ void WebViewInstance::show(ShowArgs &&args) {
+ 		.sameOrigin = args.result.sameOrigin,
+ 		.allowClipboardRead = allowClipboardRead,
+ 		.downloadsProgress = downloads->progress(_bot),
++		.checkinSession = _session,
++		.checkinBotId = QString::number(peerToUser(_bot->id).bare),
++		.checkinBotMenu = v::is<WebViewSourceBotMenu>(_source),
+ 	});
+ 	started(args.result.queryId);
+ 
+@@ -1553,6 +1556,8 @@ void WebViewInstance::showGame() {
+ 		.bottom = rpl::single('@' + _bot->username()),
+ 		.delegate = static_cast<Ui::BotWebView::Delegate*>(this),
+ 		.menuButtons = Ui::BotWebView::MenuButton::ShareGame,
++		.checkinSession = _session,
++		.checkinBotId = QString::number(peerToUser(_bot->id).bare),
+ 	});
+ }
+ 
+diff --git a/Telegram/SourceFiles/integration/checkin_bridge.cpp b/Telegram/SourceFiles/integration/checkin_bridge.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7dbd34bfa285a7494443eb13927566fa8c09a41f
+--- /dev/null
++++ b/Telegram/SourceFiles/integration/checkin_bridge.cpp
+@@ -0,0 +1,1958 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "integration/checkin_bridge.h"
++
++#include "api/api_authorizations.h"
++#include "apiwrap.h"
++#include "base/weak_ptr.h"
++#include "core/application.h"
++#include "data/data_chat.h"
++#include "data/data_chat_filters.h"
++#include "data/data_channel.h"
++#include "data/data_session.h"
++#include "data/data_user.h"
++#include "history/history.h"
++#include "main/main_session.h"
++#include "inline_bots/bot_attach_web_view.h"
++#include "mtproto/facade.h"
++#include "window/window_controller.h"
++#include "window/window_session_controller.h"
++#include "webview/webview_embed.h"
++
++#include <QtCore/QCoreApplication>
++#include <QtCore/QCryptographicHash>
++#include <QtCore/QDir>
++#include <QtCore/QDeadlineTimer>
++#include <QtCore/QEventLoop>
++#include <QtCore/QFile>
++#include <QtCore/QFileInfo>
++#include <QtCore/QJsonArray>
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonObject>
++#include <QtCore/QPointer>
++#include <QtCore/QRegularExpression>
++#include <QtCore/QTimer>
++#include <QtCore/QUuid>
++#include <QtCore/QUrl>
++#include <QtNetwork/QHostAddress>
++#include <QtNetwork/QTcpServer>
++#include <QtNetwork/QTcpSocket>
++#include <QtGui/QScreen>
++#ifdef Q_OS_WIN
++#include <windows.h>
++#endif
++#include <QtWidgets/QAbstractButton>
++#include <QtWidgets/QApplication>
++#include <QtWidgets/QComboBox>
++#include <QtWidgets/QLabel>
++#include <QtWidgets/QLineEdit>
++#include <QtWidgets/QPlainTextEdit>
++#include <QtWidgets/QTabBar>
++#include <QtWidgets/QTextEdit>
++#include <QtWidgets/QWidget>
++
++#include <optional>
++
++namespace Checkin {
++namespace {
++
++constexpr auto kProtocol = 3;
++constexpr auto kWebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
++constexpr auto kMaxFrameSize = 4 * 1024 * 1024;
++constexpr auto kDiscoveryDirectory = "telegram-checkin";
++constexpr auto kMaxQtTreeNodes = 2000;
++constexpr auto kMaxQtTreeText = 240;
++constexpr auto kDeviceRefreshPolls = 200;
++constexpr auto kDevicesPagePolls = 240;
++
++[[nodiscard]] QString DiscoveryDirectory() {
++	const auto localAppData = qEnvironmentVariable("LOCALAPPDATA");
++	return localAppData.isEmpty()
++		? QDir::tempPath() + '/' + kDiscoveryDirectory
++		: localAppData + '/' + kDiscoveryDirectory;
++}
++
++[[nodiscard]] QString DiscoveryPath(qint64 pid) {
++	return DiscoveryDirectory()
++		+ QString("/kotatogram-bridge-%1.json").arg(pid);
++}
++
++[[nodiscard]] QByteArray JsonBytes(const QJsonObject &object) {
++	return QJsonDocument(object).toJson(QJsonDocument::Compact);
++}
++
++[[nodiscard]] QJsonObject ErrorObject(
++		const QString &id,
++		const QString &message) {
++	return {
++		{ "event", "error" },
++		{ "id", id },
++		{ "message", message },
++	};
++}
++
++[[nodiscard]] bool IsSavedMessagesTarget(const QString &target) {
++	const auto value = target.trimmed().toLower();
++	return value == u"saved"_q
++		|| value == u"me"_q
++		|| value == u"self"_q
++		|| value == u"saved_messages"_q
++		|| value == u"saved-messages"_q;
++}
++
++[[nodiscard]] bool IsValidUsername(const QString &username) {
++	return QRegularExpression(
++		"^[A-Za-z][A-Za-z0-9_]{4,31}$").match(username).hasMatch();
++}
++
++[[nodiscard]] QString UsernameFromTarget(const QString &target) {
++	auto username = target.trimmed();
++	const auto privateLink = QRegularExpression(
++		"^(?:https?://)?(?:t\\.me|telegram\\.me)/c/\\d+(?:/\\d+)?(?:[?#].*)?$",
++		QRegularExpression::CaseInsensitiveOption);
++	if (privateLink.match(username).hasMatch()) {
++		return QString();
++	}
++	if (username.startsWith('@')) {
++		const auto value = username.mid(1);
++		return IsValidUsername(value) ? value : QString();
++	}
++	for (const auto prefix : {
++		u"https://t.me/"_q,
++		u"http://t.me/"_q,
++		u"t.me/"_q,
++		u"https://telegram.me/"_q,
++		u"http://telegram.me/"_q,
++		u"telegram.me/"_q,
++	}) {
++		if (username.startsWith(prefix, Qt::CaseInsensitive)) {
++			const auto value = username.mid(prefix.size()).section(
++				QRegularExpression("[/?#]"),
++				0,
++				0);
++			return IsValidUsername(value) ? value : QString();
++		}
++	}
++	if (!username.startsWith('-')
++		&& username.size() >= 5
++		&& username.size() <= 32
++		&& !username.contains(' ')) {
++		return IsValidUsername(username) ? username : QString();
++	}
++	return QString();
++}
++
++[[nodiscard]] std::optional<ChannelId> ChannelIdFromTarget(
++		const QString &target) {
++	const auto privateLink = QRegularExpression(
++		"^(?:https?://)?(?:t\\.me|telegram\\.me)/c/(\\d+)(?:/\\d+)?(?:[?#].*)?$",
++		QRegularExpression::CaseInsensitiveOption);
++	const auto privateLinkMatch = privateLink.match(target.trimmed());
++	if (privateLinkMatch.hasMatch()) {
++		bool ok = false;
++		const auto bare = privateLinkMatch.captured(1).toULongLong(&ok);
++		return ok && bare
++			? std::optional<ChannelId>(ChannelId(bare))
++			: std::nullopt;
++	}
++	bool ok = false;
++	const auto value = target.trimmed().toLongLong(&ok);
++	if (!ok || value >= -1000000000000LL) {
++		return std::nullopt;
++	}
++	const auto bare = -value - 1000000000000LL;
++	return bare > 0
++		? std::optional<ChannelId>(ChannelId(bare))
++		: std::nullopt;
++}
++
++[[nodiscard]] std::optional<ChatId> ChatIdFromTarget(
++		const QString &target) {
++	bool ok = false;
++	const auto value = target.trimmed().toLongLong(&ok);
++	if (!ok || value >= 0 || value <= -1000000000000LL) {
++		return std::nullopt;
++	}
++	const auto bare = -value;
++	return bare > 0
++		? std::optional<ChatId>(ChatId(BareId(bare)))
++		: std::nullopt;
++}
++
++[[nodiscard]] bool IsSupportedTargetPeer(not_null<PeerData*> peer) {
++	return peer->isUser() || peer->isChat() || peer->isChannel();
++}
++
++[[nodiscard]] qint64 TelegramPeerId(not_null<PeerData*> peer) {
++	if (peer->isUser()) {
++		return qint64(peerToUser(peer->id).bare);
++	} else if (peer->isChat()) {
++		return -qint64(peerToChat(peer->id).bare);
++	} else if (peer->isChannel()) {
++		return -(qint64(peerToChannel(peer->id).bare) + 1000000000000LL);
++	}
++	return qint64(peer->id.value);
++}
++
++[[nodiscard]] QString TargetForPeer(not_null<PeerData*> peer) {
++	if (peer->isSelf()) {
++		return u"saved"_q;
++	}
++	return QString::number(TelegramPeerId(peer));
++}
++
++[[nodiscard]] QString TargetKind(not_null<PeerData*> peer) {
++	if (peer->isSelf()) {
++		return u"saved_messages"_q;
++	} else if (peer->isChat()) {
++		return u"group"_q;
++	} else if (peer->isMegagroup()) {
++		return u"supergroup"_q;
++	} else if (peer->isUser()) {
++		return u"private"_q;
++	}
++	return u"channel"_q;
++}
++
++void AppendTarget(QJsonArray &targets, not_null<PeerData*> peer) {
++	if (!IsSupportedTargetPeer(peer) || !peer->isLoaded()) {
++		return;
++	}
++	const auto target = TargetForPeer(peer);
++	if (target.isEmpty()) {
++		return;
++	}
++	auto folderIds = QJsonArray();
++	if (const auto history = peer->owner().historyLoaded(peer)) {
++		for (const auto &filter : peer->owner().chatsFilters().list()) {
++			if (filter.id() && filter.contains(history)) {
++				folderIds.append(QString::number(filter.id()));
++			}
++		}
++	}
++	const auto user = peer->asUser();
++	targets.append(QJsonObject{
++		{ "target", target },
++		{ "chat_id", TelegramPeerId(peer) },
++		{ "name", peer->isSelf() ? QString("Saved Messages") : peer->name() },
++		{ "username", peer->username() },
++		{ "kind", TargetKind(peer) },
++		{ "bot", user && user->isBot() },
++		{ "folder_ids", folderIds },
++	});
++}
++
++[[nodiscard]] QString WidgetText(QWidget *widget) {
++	if (const auto button = qobject_cast<QAbstractButton*>(widget)) {
++		return button->text();
++	} else if (const auto label = qobject_cast<QLabel*>(widget)) {
++		return label->text();
++	} else if (const auto field = qobject_cast<QLineEdit*>(widget)) {
++		return field->text();
++	} else if (const auto field = qobject_cast<QPlainTextEdit*>(widget)) {
++		return field->toPlainText();
++	} else if (const auto field = qobject_cast<QTextEdit*>(widget)) {
++		return field->toPlainText();
++	} else if (const auto combo = qobject_cast<QComboBox*>(widget)) {
++		return combo->currentText();
++	} else if (const auto tabs = qobject_cast<QTabBar*>(widget)) {
++		return tabs->tabText(tabs->currentIndex());
++	}
++	return {};
++}
++
++void AppendQtWidget(
++		QJsonArray &children,
++		QWidget *widget,
++		int depth,
++		int &count) {
++	if (!widget || depth > 12 || count >= kMaxQtTreeNodes) {
++		return;
++	}
++	++count;
++	const auto geometry = widget->geometry();
++	const auto text = WidgetText(widget).left(kMaxQtTreeText);
++	auto object = QJsonObject{
++		{ "class", widget->metaObject()->className() },
++		{ "object_name", widget->objectName() },
++		{ "window_title", widget->windowTitle() },
++		{ "text", text },
++		{ "visible", widget->isVisible() },
++		{ "enabled", widget->isEnabled() },
++		{ "x", geometry.x() },
++		{ "y", geometry.y() },
++		{ "width", geometry.width() },
++		{ "height", geometry.height() },
++	};
++	QJsonArray nested;
++	for (const auto child : widget->children()) {
++		if (const auto childWidget = qobject_cast<QWidget*>(child)) {
++			AppendQtWidget(nested, childWidget, depth + 1, count);
++		}
++	}
++	if (!nested.isEmpty()) {
++		object.insert("children", nested);
++	}
++	children.append(object);
++}
++
++[[nodiscard]] QJsonObject QtTreeObject() {
++	QJsonArray windows;
++	int count = 0;
++	for (const auto widget : QApplication::topLevelWidgets()) {
++		if (widget->isVisible() || !widget->objectName().isEmpty()) {
++			AppendQtWidget(windows, widget, 0, count);
++		}
++	}
++	return {
++		{ "windows", windows },
++		{ "node_count", count },
++		{ "max_nodes", kMaxQtTreeNodes },
++	};
++}
++
++[[nodiscard]] QWidget *PrimaryWindow() {
++	// The primary window can be hidden from the Qt top-level scan while the
++	// tray is active.  The application controller still owns the real window,
++	// so prefer that authoritative handle before using the fallback scan.
++	if (const auto controller = Core::App().activePrimaryWindow()) {
++		return controller->widget();
++	}
++	QWidget *visibleFallback = nullptr;
++	QWidget *hiddenFallback = nullptr;
++	for (const auto widget : QApplication::topLevelWidgets()) {
++		if (!widget->isWindow()) {
++			continue;
++		}
++		const auto className = QString::fromLatin1(
++			widget->metaObject()->className()).toLower();
++		if (className.contains(u"mainwindow"_q)) {
++			if (widget->isVisible() && widget->isActiveWindow()) {
++				return widget;
++			}
++			if (widget->isVisible() && !visibleFallback) {
++				visibleFallback = widget;
++			} else if (!hiddenFallback) {
++				hiddenFallback = widget;
++			}
++		}
++	}
++	return visibleFallback ? visibleFallback : hiddenFallback;
++}
++
++void ActivatePrimaryWindow() {
++	// Use the same application-level restore path as the real tray click, then
++	// call showFromTray() on the authoritative primary widget once more.  The
++	// latter matters when the close-to-tray state has left the Qt object hidden
++	// while Windows still keeps a valid taskbar thumbnail for its HWND.
++	Core::App().activate();
++	if (const auto controller = Core::App().activePrimaryWindow()) {
++		const auto widget = controller->widget();
++		widget->setWindowState(widget->windowState() & ~Qt::WindowMinimized);
++		widget->showFromTray();
++		widget->showNormal();
++		widget->setVisible(true);
++		widget->raise();
++		widget->activateWindow();
++		QApplication::setActiveWindow(widget);
++		widget->update();
++		widget->repaint();
++	}
++	QCoreApplication::processEvents(QEventLoop::AllEvents);
++}
++
++void ArrangeDevicesWindow() {
++	const auto main = PrimaryWindow();
++	if (!main || !main->screen()) {
++		return;
++	}
++	const auto available = main->screen()->availableGeometry();
++	const auto size = QSize(480, 800).expandedTo(main->minimumSize())
++		.boundedTo(available.size());
++	main->showNormal();
++	main->setGeometry(QRect(
++		available.bottomRight() - QPoint(size.width() - 1, size.height() - 1),
++		size));
++}
++
++[[nodiscard]] QJsonObject PrimaryWindowState(QWidget *main = PrimaryWindow()) {
++	if (!main) {
++		return {
++			{ "main_hwnd", QJsonValue() },
++			{ "main_class", QString() },
++			{ "main_visible", false },
++			{ "main_active", false },
++		};
++	}
++	return {
++		// Keep the native handle as a decimal string.  QJson numbers are
++		// doubles internally, while a HWND must remain lossless on 64-bit
++		// Windows when it crosses the bridge into Rust.
++		{ "main_hwnd", QString::number(qulonglong(main->winId())) },
++		{ "main_class", main->metaObject()->className() },
++		{ "main_visible", main->isVisible() },
++		{ "main_active", main->isActiveWindow() },
++		{ "main_window_state", int(main->windowState()) },
++	};
++}
++
++[[nodiscard]] bool IsSessionsWidget(QWidget *widget) {
++	if (!widget) {
++		return false;
++	}
++	// SessionsContent does not declare its own Q_OBJECT, so Qt reports the
++	// Ui::RpWidget meta-object rather than the concrete class name.  The
++	// bridge marks this exact widget with dynamic properties; prefer those
++	// properties over a fragile class-name heuristic.
++	if (widget->property("kotato_devices_loading").isValid()
++		|| widget->property("kotato_devices_loaded").isValid()) {
++		return true;
++	}
++	const auto className = QString::fromLatin1(
++		widget->metaObject()->className()).toLower();
++	const auto objectName = widget->objectName().toLower();
++	return className.contains(u"sessionscontent"_q)
++		|| className.contains(u"activesessions"_q)
++		|| objectName.contains(u"sessions"_q);
++}
++
++[[nodiscard]] int SessionsWidgetCount(QWidget *root) {
++	if (!root) {
++		return 0;
++	}
++	const auto isVisibleSessions = [](QWidget *widget) {
++		return IsSessionsWidget(widget)
++			&& widget->isVisible();
++	};
++	auto count = isVisibleSessions(root) ? 1 : 0;
++	for (const auto child : root->findChildren<QWidget*>()) {
++		count += isVisibleSessions(child) ? 1 : 0;
++	}
++	return count;
++}
++
++[[nodiscard]] bool SessionsWidgetLoaded(QWidget *root) {
++	if (!root) {
++		return false;
++	}
++	const auto isLoaded = [](QWidget *widget) {
++		return IsSessionsWidget(widget)
++			&& widget->property("kotato_devices_loaded").toBool();
++	};
++	if (isLoaded(root)) {
++		return true;
++	}
++	for (const auto child : root->findChildren<QWidget*>()) {
++		if (isLoaded(child)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void CloseTransientPopups() {
++	for (const auto widget : QApplication::topLevelWidgets()) {
++		if (widget->isVisible()
++			&& (widget->windowType() == Qt::Popup
++				|| widget->windowType() == Qt::ToolTip)) {
++			widget->close();
++		}
++	}
++	if (const auto popup = QApplication::activePopupWidget()) {
++		popup->close();
++	}
++}
++
++[[nodiscard]] QJsonObject DevicesPageState() {
++	const auto main = PrimaryWindow();
++	const auto popupCount = ranges::count_if(
++		QApplication::topLevelWidgets(),
++		[](QWidget *widget) {
++			return widget->isVisible()
++				&& (widget->windowType() == Qt::Popup
++					|| widget->windowType() == Qt::ToolTip);
++		});
++	QRect devicesGeometry;
++	if (main) {
++		for (const auto widget : main->findChildren<QWidget*>()) {
++			if (IsSessionsWidget(widget) && widget->isVisible()) {
++				const auto visible = widget->visibleRegion().boundingRect();
++				devicesGeometry = QRect(
++					widget->mapToGlobal(visible.topLeft()), visible.size());
++				break;
++			}
++		}
++	}
++	QJsonArray blockingWindows;
++	for (const auto widget : QApplication::topLevelWidgets()) {
++		if (!main || widget == main || !widget->isVisible()
++			|| !widget->isWindow()
++			|| widget->windowType() == Qt::Popup
++			|| widget->windowType() == Qt::ToolTip
++			|| !widget->frameGeometry().intersects(devicesGeometry)) {
++			continue;
++		}
++#ifdef Q_OS_WIN
++		const auto handle = GetAncestor(
++			reinterpret_cast<HWND>(widget->winId()), GA_ROOT);
++		const auto mainHandle = GetAncestor(
++			reinterpret_cast<HWND>(main->winId()), GA_ROOT);
++		if (!handle || !mainHandle || handle == mainHandle) {
++			continue;
++		}
++		// Other client windows behind the capture target cannot obscure it.
++		auto above = GetWindow(mainHandle, GW_HWNDPREV);
++		while (above && above != handle) {
++			above = GetWindow(above, GW_HWNDPREV);
++		}
++		if (!above) {
++			continue;
++		}
++#endif
++		const auto geometry = widget->frameGeometry();
++		blockingWindows.append(QJsonObject{
++			{ "class", widget->metaObject()->className() },
++			{ "type", int(widget->windowType()) },
++			{ "x", geometry.x() }, { "y", geometry.y() },
++			{ "width", geometry.width() }, { "height", geometry.height() },
++		});
++	}
++	const auto blockingWindowCount = blockingWindows.size();
++	const auto sessions = SessionsWidgetCount(main);
++	const auto sessionsLoaded = SessionsWidgetLoaded(main);
++	auto result = QJsonObject{
++		{ "client", "64gram" },
++		{ "page", "settings/devices" },
++		{ "ready", main && main->isVisible() && main->isActiveWindow()
++			&& sessions > 0 && sessionsLoaded
++			&& popupCount == 0 && blockingWindowCount == 0 },
++		{ "painted", main && main->isVisible() },
++		{ "main_visible", main && main->isVisible() },
++		{ "main_active", main && main->isActiveWindow() },
++		{ "sessions_nodes", sessions },
++		{ "sessions_loaded", sessionsLoaded },
++		{ "sessions_loading", sessions > 0 && !sessionsLoaded },
++		{ "popup_count", popupCount },
++		{ "blocking_window_count", blockingWindowCount },
++		{ "blocking_windows", blockingWindows },
++	};
++	if (main) {
++		for (const auto widget : main->findChildren<QWidget*>()) {
++			if (!IsSessionsWidget(widget) || !widget->isVisible()) {
++				continue;
++			}
++			const auto visible = widget->visibleRegion().boundingRect();
++			const auto origin = widget->mapTo(main, visible.topLeft());
++			const auto scale = main->devicePixelRatioF();
++			result.insert("devices_rect", QJsonObject{
++				{ "x", qRound(origin.x() * scale) },
++				{ "y", qRound(origin.y() * scale) },
++				{ "width", qRound(visible.width() * scale) },
++				{ "height", qRound(visible.height() * scale) },
++			});
++			break;
++		}
++	}
++	const auto nativeState = PrimaryWindowState(main);
++	for (auto i = nativeState.constBegin();
++		i != nativeState.constEnd();
++		++i) {
++		result.insert(i.key(), i.value());
++	}
++	return result;
++}
++
++[[nodiscard]] QJsonObject AuthorizationObject(
++		const Api::Authorizations::Entry &entry) {
++	return {
++		{ "hash", QString::number(qulonglong(entry.hash)) },
++		{ "current", entry.hash == 0 },
++		{ "incomplete", entry.incomplete },
++		{ "calls_disabled", entry.callsDisabled },
++		{ "api_id", entry.apiId },
++		{ "active_time", qint64(entry.activeTime) },
++		{ "name", entry.name },
++		{ "active", entry.active },
++		{ "info", entry.info },
++		{ "ip", entry.ip },
++		{ "location", entry.location },
++		{ "system", entry.system },
++		{ "platform", entry.platform },
++	};
++}
++
++[[nodiscard]] QJsonArray AuthorizationArray(
++		const Api::Authorizations::List &list) {
++	QJsonArray result;
++	for (const auto &entry : list) {
++		result.append(AuthorizationObject(entry));
++	}
++	return result;
++}
++
++struct WebviewPending {
++	QPointer<QTimer> timer;
++	Fn<void(QJsonObject)> done;
++};
++
++struct WebviewEntry {
++	QString id;
++	base::weak_ptr<Main::Session> session;
++	Webview::Window *window = nullptr;
++	QPointer<QWidget> panel;
++	QString url;
++	QString botId;
++	bool botMenu = false;
++	bool ready = false;
++	QHash<QString, WebviewPending> pending;
++};
++
++QHash<Webview::Window*, std::shared_ptr<WebviewEntry>> Webviews;
++
++[[nodiscard]] QJsonObject EvalError(
++		const QString &code,
++		const QString &message) {
++	return {
++		{ "status", "error" },
++		{ "code", code },
++		{ "message", message },
++	};
++}
++
++void CompleteEval(
++		const std::shared_ptr<WebviewEntry> &entry,
++		const QString &token,
++		QJsonObject result) {
++	auto pending = entry->pending.take(token);
++	if (pending.timer) {
++		pending.timer->stop();
++		pending.timer->deleteLater();
++	}
++	if (pending.done) {
++		result.insert("webview_id", entry->id);
++		pending.done(std::move(result));
++	}
++}
++
++void CancelWebviewEvals(
++		const std::shared_ptr<WebviewEntry> &entry,
++		const QString &code,
++		const QString &message) {
++	for (const auto &token : entry->pending.keys()) {
++		CompleteEval(entry, token, EvalError(code, message));
++	}
++}
++
++[[nodiscard]] QString PublicPageUrl(const QString &address) {
++	auto url = QUrl(address);
++	url.setQuery(QString());
++	url.setFragment(QString());
++	url.setUserInfo(QString());
++	return url.toString();
++}
++
++[[nodiscard]] QByteArray EvalScript(
++		const QString &token,
++		const QString &script) {
++	const auto arguments = QJsonDocument(QJsonArray{
++		token,
++		script,
++	}).toJson(QJsonDocument::Compact);
++	return R"JS((async function(args) {
++const invoke = window.external.invoke.bind(window.external);
++const send = payload => invoke(JSON.stringify({
++    checkin_eval: args[0], payload
++}));
++try {
++    const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
++    const value = await new AsyncFunction(args[1]).call(window);
++    const encoded = JSON.stringify(value);
++    if (encoded !== undefined && encoded.length > 262144) {
++        send({status: 'error', code: 'result_too_large', message: 'Result exceeds 256K characters'});
++        return;
++    }
++    send({status: 'ok', value_type: typeof value,
++        result: encoded === undefined ? null : JSON.parse(encoded),
++        url: location.href, title: document.title});
++} catch (error) {
++    send({status: 'error', code: 'script_error',
++        message: String(error).slice(0, 8192),
++        stack: String(error && error.stack || '').slice(0, 16384)});
++}
++})( )JS" + arguments + ");";
++}
++
++class BridgeServer final : public QObject {
++public:
++	explicit BridgeServer(Main::Session *session)
++	: _sessionLifetime(base::make_weak(session))
++	, _token(QUuid::createUuid().toString(QUuid::WithoutBraces)) {
++		connect(&_server, &QTcpServer::newConnection, this, [this] {
++			while (_server.hasPendingConnections()) {
++				const auto socket = _server.nextPendingConnection();
++				_connections.insert(socket, {});
++				connect(socket, &QTcpSocket::readyRead, this, [this, socket] {
++					readSocket(socket);
++				});
++				connect(socket, &QTcpSocket::disconnected, this, [this, socket] {
++					_connections.remove(socket);
++					socket->deleteLater();
++				});
++			}
++		});
++	}
++
++	~BridgeServer() override {
++		for (const auto &entry : Webviews) {
++			if (entry->session.get() == session()) {
++				CancelWebviewEvals(entry, u"session_closed"_q, u"Client session closed"_q);
++			}
++		}
++		_server.close();
++		for (const auto socket : _connections.keys()) {
++			socket->disconnectFromHost();
++		}
++		QFile::remove(_discoveryPath);
++	}
++
++	[[nodiscard]] Main::Session *session() const {
++		return _sessionLifetime.get();
++	}
++
++	bool start() {
++		if (!_server.listen(QHostAddress::LocalHost, 0)) {
++			return false;
++		}
++		_discoveryPath = DiscoveryPath(QCoreApplication::applicationPid());
++		QDir().mkpath(QFileInfo(_discoveryPath).path());
++		const auto port = _server.serverPort();
++		const auto object = QJsonObject{
++			{ "pid", QCoreApplication::applicationPid() },
++			{ "port", port },
++			{ "url", QString("ws://127.0.0.1:%1").arg(port) },
++			{ "token", _token },
++			{ "protocol", kProtocol },
++			{ "engine", "kotatogram-apiwrap" },
++			{ "client", "64gram" },
++		};
++		QFile file(_discoveryPath);
++		if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
++			_server.close();
++			return false;
++		}
++		const auto bytes = JsonBytes(object);
++		if (file.write(bytes) != bytes.size()) {
++			_server.close();
++			QFile::remove(_discoveryPath);
++			return false;
++		}
++		return true;
++	}
++
++private:
++	struct Connection {
++		QByteArray buffer;
++		bool upgraded = false;
++	};
++
++	void waitForDevicesPage(
++			QPointer<QTcpSocket> socket,
++			const QString &id,
++			int attempt,
++			int readyStreak) {
++		if (!socket || attempt >= kDevicesPagePolls) {
++			if (socket) {
++				auto error = ErrorObject(
++					id,
++					"devices page did not become active and painted in time");
++				error.insert("state", DevicesPageState());
++				sendJson(socket.data(), error);
++			}
++				return;
++		}
++		CloseTransientPopups();
++		// Repeat the same tray restore operation on every poll.  Qt can report
++		// the window as active while the shell still has the old hidden/minimized
++		// presentation; the native showFromTray path is idempotent and repairs
++		// that mismatch before we accept the page state.
++		ActivatePrimaryWindow();
++		if (const auto main = PrimaryWindow()) {
++			main->showNormal();
++			main->raise();
++			main->activateWindow();
++			main->update();
++			main->repaint();
++		}
++		QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
++		const auto state = DevicesPageState();
++		if (state.value("ready").toBool()) {
++			if (readyStreak < 1) {
++				const auto self = QPointer<BridgeServer>(this);
++				QTimer::singleShot(50, this, [self, socket, id] {
++					if (self) {
++						self->waitForDevicesPage(socket, id, 1, 1);
++					}
++				});
++				return;
++			}
++			auto result = state;
++			result.insert("event", "result");
++			result.insert("id", id);
++			result.insert("status", "ok");
++			result.insert("engine", "kotatogram-qt");
++			sendJson(socket.data(), result);
++			return;
++		}
++		const auto self = QPointer<BridgeServer>(this);
++		QTimer::singleShot(50, this, [self, socket, id, attempt] {
++			if (self) {
++				self->waitForDevicesPage(socket, id, attempt + 1, 0);
++			}
++		});
++	}
++
++	void openBotMenu(
++			QPointer<QTcpSocket> socket,
++			const QString &id,
++			UserData *bot,
++			QDeadlineTimer deadline,
++			bool launched = false,
++			QString pinnedWindow = QString(),
++			bool reused = false) {
++		if (!socket) {
++			return;
++		} else if (!session()) {
++			sendJson(socket, ErrorObject(id, u"Client session closed"_q));
++			return;
++		} else if (deadline.hasExpired()) {
++			sendJson(socket, ErrorObject(id, u"等待小程序超时；请检查网络，并在 64Gram 完成首次打开确认后重试"_q));
++			return;
++		}
++		const auto primary = Core::App().activePrimaryWindow();
++		if (!primary || primary->maybeSession() != session()
++			|| primary->locked() || !primary->sessionController()) {
++			sendJson(socket, ErrorObject(id, u"请在 64Gram 解锁并切换到桥接账号后重试"_q));
++			return;
++		}
++		const auto botId = QString::number(TelegramPeerId(bot));
++		auto selected = std::shared_ptr<WebviewEntry>();
++		for (const auto &entry : Webviews) {
++			if (entry->session.get() == session()
++				&& entry->botId == botId && entry->botMenu && entry->panel) {
++				if (!pinnedWindow.isEmpty() && entry->id != pinnedWindow) {
++					continue;
++				} else if (selected) {
++					sendJson(socket, ErrorObject(id, u"机器人对应多个菜单窗口，请关闭多余窗口后重试"_q));
++					return;
++				}
++				selected = entry;
++			}
++		}
++		if (selected) {
++			if (pinnedWindow.isEmpty()) {
++				pinnedWindow = selected->id;
++				reused = !launched;
++				selected->panel->showNormal();
++				selected->panel->raise();
++				selected->panel->activateWindow();
++			}
++			if (selected->ready) {
++				sendJson(socket, {
++					{ "event", "result" },
++					{ "id", id },
++					{ "status", "ok" },
++					{ "webview_id", selected->id },
++					{ "bot_id", selected->botId },
++					{ "bot_menu", true },
++					{ "title", selected->panel->windowTitle() },
++					{ "url", PublicPageUrl(selected->url) },
++					{ "ready", true },
++					{ "reused", reused },
++				});
++				return;
++			}
++		} else if (!pinnedWindow.isEmpty()) {
++			sendJson(socket, ErrorObject(id, u"等待的小程序窗口已关闭，请重新打开"_q));
++			return;
++		} else if (!launched && bot->isFullLoaded()) {
++			if (!bot->botInfo || bot->botInfo->botMenuButtonUrl.isEmpty()) {
++				sendJson(socket, ErrorObject(id, u"该机器人没有网页菜单按钮，请核对目标机器人"_q));
++				return;
++			}
++			Core::App().activate();
++			primary->widget()->showFromTray();
++			const auto controller = primary->sessionController();
++			session()->attachWebView().open({
++				.bot = bot,
++				.context = {
++					.controller = controller,
++					.action = Api::SendAction(session()->data().history(bot)),
++				},
++				.button = { .url = bot->botInfo->botMenuButtonUrl.toUtf8() },
++				.source = InlineBots::WebViewSourceBotMenu(),
++			});
++			launched = true;
++		}
++		QTimer::singleShot(100, this, [=] {
++			openBotMenu(socket, id, bot, deadline, launched, pinnedWindow, reused);
++		});
++	}
++
++	void listDevices(
++			QPointer<QTcpSocket> socket,
++			const QString &id,
++			qint64 receivedBefore,
++			int attempt) {
++		if (!socket) {
++			return;
++		}
++		const auto activeSession = session();
++		if (!activeSession) {
++			sendJson(socket.data(), ErrorObject(id, "Kotatogram session is no longer available"));
++			return;
++		}
++		auto &authorizations = activeSession->api().authorizations();
++		const auto received = qint64(authorizations.lastReceivedTime());
++		const auto refreshed = received > receivedBefore;
++		if (refreshed || attempt >= kDeviceRefreshPolls) {
++			const auto list = authorizations.list();
++			const auto activeCount = ranges::count_if(
++				list,
++				[](const auto &entry) { return entry.hash == 0; });
++			const auto total = authorizations.total();
++			const auto countReady = total >= 1;
++			const auto ready = countReady;
++			auto result = QJsonObject{
++				{ "event", "result" },
++				{ "id", id },
++				{ "status", "ok" },
++				{ "engine", "kotatogram-apiwrap" },
++				{ "ready", ready },
++				{ "count_ready", countReady },
++				{ "refreshed", refreshed },
++				{ "last_received", received },
++				{ "total", total },
++				{ "device_count", qint64(list.size()) },
++				{ "active_count", qint64(activeCount) },
++				{ "devices", AuthorizationArray(list) },
++			};
++			if (!countReady) {
++				result.insert(
++					"message",
++					"device authorization list has not loaded");
++			} else if (!refreshed) {
++				result.insert(
++					"message",
++					"using the already loaded device authorization list");
++			}
++			sendJson(socket.data(), result);
++			return;
++		}
++		const auto self = QPointer<BridgeServer>(this);
++		QTimer::singleShot(50, this, [self, socket, id, receivedBefore, attempt] {
++			if (self) {
++				self->listDevices(socket, id, receivedBefore, attempt + 1);
++			}
++		});
++	}
++
++	void readSocket(QTcpSocket *socket) {
++		auto i = _connections.find(socket);
++		if (i == _connections.end()) {
++			return;
++		}
++		i->buffer += socket->readAll();
++		if (!i->upgraded && !upgrade(socket, *i)) {
++			return;
++		}
++		if (i->upgraded) {
++			readFrames(socket, *i);
++		}
++	}
++
++	bool upgrade(QTcpSocket *socket, Connection &connection) {
++		const auto end = connection.buffer.indexOf("\r\n\r\n");
++		if (end < 0) {
++			if (connection.buffer.size() > 16 * 1024) {
++				socket->disconnectFromHost();
++			}
++			return false;
++		}
++		const auto request = QString::fromUtf8(
++			connection.buffer.left(end));
++		connection.buffer.remove(0, end + 4);
++		const auto lines = request.split("\r\n");
++		QString key;
++		QString token;
++		for (const auto &line : lines) {
++			const auto separator = line.indexOf(':');
++			if (separator < 0) {
++				continue;
++			}
++			const auto name = line.left(separator).trimmed();
++			const auto value = line.mid(separator + 1).trimmed();
++			if (name.compare("Sec-WebSocket-Key", Qt::CaseInsensitive) == 0) {
++				key = value;
++			} else if (name.compare("Authorization", Qt::CaseInsensitive) == 0
++				&& value.startsWith("Bearer ")) {
++				token = value.mid(7);
++			}
++		}
++		if (token.isEmpty()) {
++			const auto path = lines.value(0).section(' ', 1, 1);
++			const auto query = path.section('?', 1, 1);
++			for (const auto &part : query.split('&')) {
++				if (part.startsWith("token=")) {
++					token = QUrl::fromPercentEncoding(part.mid(6).toUtf8());
++				}
++			}
++		}
++		if (key.isEmpty() || token != _token) {
++			socket->write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
++			socket->disconnectFromHost();
++			return false;
++		}
++		const auto accept = QCryptographicHash::hash(
++			key.toUtf8() + kWebSocketGuid,
++			QCryptographicHash::Sha1).toBase64();
++		const auto response = QByteArray(
++			"HTTP/1.1 101 Switching Protocols\r\n"
++			"Upgrade: websocket\r\n"
++			"Connection: Upgrade\r\n"
++			"Sec-WebSocket-Accept: ")
++			+ accept
++			+ "\r\n\r\n";
++		socket->write(response);
++		connection.upgraded = true;
++		sendJson(socket, StatusObject());
++		return true;
++	}
++
++	void readFrames(QTcpSocket *socket, Connection &connection) {
++		while (true) {
++			if (connection.buffer.size() < 2) {
++				return;
++			}
++			const auto first = uchar(connection.buffer.at(0));
++			const auto second = uchar(connection.buffer.at(1));
++			const auto opcode = first & 0x0F;
++			const auto masked = (second & 0x80) != 0;
++			quint64 length = second & 0x7F;
++			int headerSize = 2;
++			if (length == 126) {
++				if (connection.buffer.size() < 4) return;
++				length = (quint64(uchar(connection.buffer.at(2))) << 8)
++					| quint64(uchar(connection.buffer.at(3)));
++				headerSize = 4;
++			} else if (length == 127) {
++				if (connection.buffer.size() < 10) return;
++				length = 0;
++				for (auto index = 0; index != 8; ++index) {
++					length = (length << 8)
++						| quint64(uchar(connection.buffer.at(2 + index)));
++				}
++				headerSize = 10;
++			}
++			if (length > kMaxFrameSize || (!masked && opcode < 8)) {
++				socket->disconnectFromHost();
++				return;
++			}
++			const auto maskSize = masked ? 4 : 0;
++			const auto total = quint64(headerSize + maskSize) + length;
++			if (quint64(connection.buffer.size()) < total) {
++				return;
++			}
++			auto payload = connection.buffer.mid(
++				headerSize + maskSize,
++				qsizetype(length));
++			if (masked) {
++				for (quint64 index = 0; index != length; ++index) {
++					payload.data()[int(index)] ^= connection.buffer.at(
++						headerSize + int(index % 4));
++				}
++			}
++			connection.buffer.remove(0, qsizetype(total));
++			if (opcode == 0x8) {
++				sendFrame(socket, 0x8, {});
++				socket->disconnectFromHost();
++				return;
++			} else if (opcode == 0x9) {
++				sendFrame(socket, 0xA, payload);
++			} else if (opcode == 0x1) {
++				handleCommand(socket, QString::fromUtf8(payload));
++			}
++		}
++	}
++
++	void handleCommand(QTcpSocket *socket, const QString &serialized) {
++		const auto document = QJsonDocument::fromJson(serialized.toUtf8());
++		if (!document.isObject()) {
++			sendJson(socket, ErrorObject({}, "invalid JSON command"));
++			return;
++		}
++		const auto object = document.object();
++		const auto id = object.value("id").toString(
++			QUuid::createUuid().toString(QUuid::WithoutBraces));
++		const auto op = object.value("op").toString();
++		if (op == "status") {
++			auto result = StatusObject();
++			result.insert("event", "result");
++			result.insert("id", id);
++			result.insert("status", "ok");
++			sendJson(socket, result);
++			return;
++		}
++		if (op == "webview_open") {
++			const auto target = object.value("target").toString().trimmed();
++			if (target.isEmpty()) {
++				sendJson(socket, ErrorObject(id, u"请填写 OA 机器人用户名或数字 ID"_q));
++				return;
++			}
++			sendJson(socket, { { "event", "accepted" }, { "id", id } });
++			resolveTarget(QPointer<QTcpSocket>(socket), id, target,
++				QString(), QString(), false, 0, object);
++			return;
++		}
++		if (op == "webview_list") {
++			auto windows = QJsonArray();
++			for (const auto &entry : Webviews) {
++				if (entry->session.get() == session() && entry->panel) {
++					windows.append(QJsonObject{
++						{ "webview_id", entry->id },
++						{ "bot_id", entry->botId },
++						{ "bot_menu", entry->botMenu },
++						{ "title", entry->panel->windowTitle() },
++						{ "url", PublicPageUrl(entry->url) },
++						{ "ready", entry->ready },
++					});
++				}
++			}
++			sendJson(socket, {
++				{ "event", "result" },
++				{ "id", id },
++				{ "status", "ok" },
++				{ "webviews", windows },
++			});
++			return;
++		}
++		if (op == "webview_eval") {
++			const auto windowId = object.value("webview_id").toString();
++			const auto script = object.value("script").toString();
++			const auto timeoutValue = object.value("timeout_ms");
++			const auto timeout = timeoutValue.isUndefined()
++				? 10000
++				: timeoutValue.toInt(0);
++			const auto self = QPointer<BridgeServer>(this);
++			const auto client = QPointer<QTcpSocket>(socket);
++			const auto done = [=](QJsonObject result) {
++				if (self && client) {
++					result.insert("event", "result");
++					result.insert("id", id);
++					self->sendJson(client, result);
++				}
++			};
++			if (windowId.isEmpty() || script.trimmed().isEmpty()
++				|| script.toUtf8().size() > 256 * 1024
++				|| timeout < 1 || timeout > 60000) {
++				done(EvalError(u"invalid_arguments"_q, u"Select a window, provide a script up to 256 KiB and timeout_ms between 1 and 60000"_q));
++				return;
++			}
++			auto selected = std::shared_ptr<WebviewEntry>();
++			for (const auto &entry : Webviews) {
++				if (entry->id == windowId && entry->session.get() == session()) {
++					selected = entry;
++					break;
++				}
++			}
++			if (!selected || !selected->panel) {
++				done(EvalError(u"window_closed"_q, u"Mini app window is no longer open; refresh the window list"_q));
++				return;
++			} else if (!selected->ready) {
++				done(EvalError(u"page_not_ready"_q, u"Wait for the page to finish loading"_q));
++				return;
++			} else if (selected->pending.size() >= 8) {
++				done(EvalError(u"busy"_q, u"Too many pending scripts in this window"_q));
++				return;
++			}
++			const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
++			const auto timer = new QTimer(this);
++			timer->setSingleShot(true);
++			selected->pending.insert(token, { timer, done });
++			connect(timer, &QTimer::timeout, timer, [=] {
++				CompleteEval(selected, token, EvalError(u"timeout"_q, u"Timed out waiting for JavaScript; the script may still be running"_q));
++			});
++			connect(socket, &QObject::destroyed, timer, [=] {
++				CompleteEval(selected, token, EvalError(u"disconnected"_q, u"Debug client disconnected"_q));
++			});
++			timer->start(timeout);
++			selected->window->eval(EvalScript(token, script));
++			return;
++		}
++		if (op == "qt_tree") {
++			auto result = QtTreeObject();
++			result.insert("event", "result");
++			result.insert("id", id);
++			result.insert("status", "ok");
++			result.insert("engine", "kotatogram-qt");
++			sendJson(socket, result);
++			return;
++		}
++		if (op == "list_targets") {
++			const auto activeSession = session();
++			if (!activeSession) {
++				sendJson(socket, ErrorObject(id, "Kotatogram session is no longer available"));
++				return;
++			}
++			auto &filters = activeSession->data().chatsFilters();
++			if (!filters.loaded()) {
++				filters.load();
++				sendJson(socket, ErrorObject(id, u"聊天文件夹正在加载，请稍后刷新"_q));
++				return;
++			}
++			auto folders = QJsonArray();
++			for (const auto &filter : filters.list()) {
++				if (filter.id()) {
++					folders.append(QJsonObject{
++						{ "id", QString::number(filter.id()) },
++						{ "name", filter.titleText().text },
++					});
++				}
++			}
++			QJsonArray targets;
++			AppendTarget(
++				targets,
++				activeSession->data().peer(activeSession->userPeerId()));
++			activeSession->data().enumerateUsers([&](not_null<UserData*> user) {
++				if (!user->isSelf() && activeSession->data().historyLoaded(user)) {
++					AppendTarget(targets, user);
++				}
++			});
++			activeSession->data().enumerateGroups([&](not_null<PeerData*> peer) {
++				AppendTarget(targets, peer);
++			});
++			activeSession->data().enumerateBroadcasts(
++				[&](not_null<ChannelData*> channel) {
++					AppendTarget(targets, channel);
++				});
++			sendJson(socket, {
++				{ "event", "result" },
++				{ "id", id },
++				{ "status", "ok" },
++				{ "targets", targets },
++				{ "folders", folders },
++			});
++			return;
++		}
++	if (op == "open_devices") {
++			CloseTransientPopups();
++			ActivatePrimaryWindow();
++			ArrangeDevicesWindow();
++			const auto opened = Core::App().openLocalUrl(
++				u"tg://settings/devices"_q,
++				{});
++			if (!opened) {
++				sendJson(socket, ErrorObject(id, "failed to open devices page"));
++				return;
++			}
++			ActivatePrimaryWindow();
++			QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
++			// Return before waiting for activation. Rust must first restore,
++			// position and foreground the window; otherwise a tray-hidden window
++			// can never satisfy isActiveWindow() here.
++			auto result = QJsonObject{
++				{ "event", "result" },
++				{ "id", id },
++				{ "status", "ok" },
++				{ "phase", "devices_page_opened" },
++				{ "engine", "kotatogram-qt" },
++			};
++			const auto nativeState = PrimaryWindowState();
++			for (auto i = nativeState.constBegin();
++				i != nativeState.constEnd();
++				++i) {
++				result.insert(i.key(), i.value());
++			}
++			sendJson(socket, result);
++			return;
++		}
++		if (op == "wait_devices_page") {
++			sendJson(socket, {
++				{ "event", "accepted" },
++				{ "id", id },
++				{ "phase", "devices_page_activation" },
++			});
++			waitForDevicesPage(QPointer<QTcpSocket>(socket), id, 0, 0);
++			return;
++		}
++		if (op == "devices_page_state") {
++			QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
++			auto result = DevicesPageState();
++			result.insert("event", "result");
++			result.insert("id", id);
++			result.insert("status", "ok");
++			result.insert("engine", "kotatogram-qt");
++			sendJson(socket, result);
++			return;
++		}
++		if (op == "list_devices") {
++			sendJson(socket, {
++				{ "event", "accepted" },
++				{ "id", id },
++				{ "phase", "devices_refresh_start" },
++			});
++			const auto activeSession = session();
++			if (!activeSession) {
++				sendJson(socket, ErrorObject(id, "Kotatogram session is no longer available"));
++				return;
++			}
++			const auto receivedBefore = qint64(
++				activeSession->api().authorizations().lastReceivedTime());
++			activeSession->api().authorizations().reload();
++			listDevices(socket, id, receivedBefore, 0);
++			return;
++		}
++		if (op == "resolve_target") {
++			sendJson(socket, { { "event", "accepted" }, { "id", id } });
++			resolveTarget(QPointer<QTcpSocket>(socket), id, object.value("target").toString());
++			return;
++		}
++		if (op == "read_history" || op == "send_private_reply") {
++			const auto target = object.value("target").toString();
++			if (target.trimmed().isEmpty()) {
++				sendJson(socket, ErrorObject(id, "target is required"));
++				return;
++			}
++			resolveTarget(QPointer<QTcpSocket>(socket), id, target,
++				QString(), QString(), false, 0, object);
++			return;
++		}
++		if (op == "send_message") {
++			const auto target = object.value("target").toString();
++			const auto message = object.value("message").toString();
++			if (target.trimmed().isEmpty() || message.trimmed().isEmpty()) {
++				sendJson(socket, ErrorObject(id, "target and message are required"));
++				return;
++			}
++			sendJson(socket, {
++				{ "event", "accepted" },
++				{ "id", id },
++				{ "target", target },
++				{ "type", "text" },
++				{ "phase", "accepted" },
++			});
++			resolveTarget(QPointer<QTcpSocket>(socket), id, target, QString(), message, true);
++			return;
++		}
++		if (op == "send_photo") {
++			const auto path = object.value("path").toString();
++			const auto target = object.value("target").toString();
++			const auto caption = object.value("caption").toString();
++			bool randomIdOk = false;
++			const auto randomId = object.value("random_id").toString().toULongLong(&randomIdOk);
++			if (path.isEmpty() || target.trimmed().isEmpty()
++				|| !randomIdOk || !randomId) {
++				sendJson(socket, ErrorObject(id, "path and target are required"));
++				return;
++			}
++			sendJson(socket, {
++				{ "event", "accepted" },
++				{ "id", id },
++				{ "target", target },
++				{ "type", "photo" },
++				{ "phase", "accepted" },
++			});
++			resolveTarget(QPointer<QTcpSocket>(socket), id, target, path, caption, false, randomId);
++			return;
++		}
++		sendJson(socket, ErrorObject(id, "unsupported bridge operation"));
++	}
++
++	void resolveTarget(
++			QPointer<QTcpSocket> socket,
++			const QString &id,
++			const QString &target,
++			const QString &path = QString(),
++			const QString &caption = QString(),
++			bool sendText = false,
++			uint64 randomId = 0,
++			QJsonObject historyRequest = {}) {
++		const auto self = QPointer<BridgeServer>(this);
++		const auto activeSession = session();
++		if (!self || !activeSession) {
++			if (socket) {
++				sendJson(socket, ErrorObject(id, "Kotatogram session is no longer available"));
++			}
++			return;
++		}
++		const auto type = sendText
++			? u"text"_q
++			: path.isEmpty()
++			? u"resolve"_q
++			: u"photo"_q;
++		sendProgress(socket, id, "resolve_start", {
++			{ "target", target },
++			{ "type", type },
++		});
++		const auto finish = [self, socket, id, target, path, caption, sendText, randomId, historyRequest](PeerData *peer) {
++			if (!self || !socket || !self->session()) {
++				return;
++			}
++			if (!peer || !IsSupportedTargetPeer(peer)) {
++				self->sendProgress(socket, id, "resolve_failed", {
++					{ "target", target },
++					{ "message", "unsupported target peer" },
++				});
++				self->sendJson(socket, ErrorObject(
++					id,
++					"target is not a supported channel, group, or saved messages"));
++				return;
++			}
++			self->sendProgress(socket, id, "target_resolved", {
++			{ "target", target },
++			{ "chat_id", TelegramPeerId(peer) },
++			{ "name", peer->isSelf() ? QString("Saved Messages") : peer->name() },
++			{ "kind", TargetKind(peer) },
++		});
++			if (!historyRequest.isEmpty()) {
++				if (historyRequest.value("op").toString() == "webview_open") {
++					const auto bot = peer->asUser();
++					if (!bot || !bot->isBot()) {
++						self->sendJson(socket, ErrorObject(id, u"目标不是机器人，请核对 OA 机器人用户名或 ID"_q));
++						return;
++					}
++					self->session()->api().requestFullPeer(bot);
++					self->openBotMenu(socket, id, bot, QDeadlineTimer(45000));
++				} else if (historyRequest.value("op").toString() == "send_private_reply") {
++					self->sendPrivateReply(socket, id, peer, historyRequest);
++				} else {
++					self->readHistory(socket, id, peer, historyRequest);
++				}
++				return;
++			}
++			if (path.isEmpty() && !sendText) {
++				self->sendJson(socket, {
++					{ "event", "result" },
++					{ "id", id },
++					{ "status", "ok" },
++					{ "target", target },
++					{ "chat_id", TelegramPeerId(peer) },
++				});
++				return;
++			}
++			self->sendProgress(socket, id, "send_start", {
++			{ "target", target },
++			{ "chat_id", TelegramPeerId(peer) },
++			{ "type", sendText ? QString("text") : QString("photo") },
++		});
++		if (sendText) {
++			self->session()->api().sendLocalText(
++				peer,
++				TextWithTags{ caption },
++				[self, socket, id, target, caption, peer](bool success) {
++					if (!self || !socket) {
++						return;
++					}
++					self->sendProgress(socket, id,
++						success ? "send_confirmed" : "send_failed", {
++							{ "target", target },
++							{ "chat_id", TelegramPeerId(peer) },
++							{ "type", "text" },
++						});
++					self->sendJson(socket, {
++						{ "event", "result" },
++						{ "id", id },
++						{ "status", success ? QString("ok") : QString("error") },
++						{ "target", target },
++						{ "chat_id", TelegramPeerId(peer) },
++						{ "engine", "kotatogram-apiwrap" },
++						{ "message", success ? QString("sent") : QString("send failed") },
++						{ "text", caption },
++					});
++				});
++			return;
++		}
++		self->session()->api().sendLocalPhoto(
++				peer,
++			path,
++			TextWithTags{ caption },
++			[self, socket, id, target, peer, randomId](bool success) {
++				if (!self || !socket) {
++					return;
++				}
++				self->sendProgress(socket, id,
++					success ? "send_confirmed" : "send_failed", {
++						{ "target", target },
++						{ "chat_id", TelegramPeerId(peer) },
++						{ "type", "photo" },
++						{ "random_id", QString::number(qulonglong(randomId)) },
++					});
++					self->sendJson(socket, {
++						{ "event", "result" },
++						{ "id", id },
++						{ "status", success ? QString("ok") : QString("error") },
++						{ "target", target },
++						{ "chat_id", TelegramPeerId(peer) },
++						{ "engine", "kotatogram-apiwrap" },
++						{ "message", success ? QString("sent") : QString("upload or send failed") },
++						{ "random_id", QString::number(qulonglong(randomId)) },
++					});
++			}, randomId);
++		};
++
++		if (IsSavedMessagesTarget(target)) {
++			sendProgress(socket, id, "resolve_saved", {});
++			finish(activeSession->data().peer(activeSession->userPeerId()));
++			return;
++		}
++
++		const auto username = UsernameFromTarget(target);
++		if (!username.isEmpty()) {
++			if (const auto peer = activeSession->data().peerByUsername(username)) {
++				sendProgress(socket, id, "resolve_username_cached", {
++					{ "username", username },
++				});
++				finish(peer);
++				return;
++			}
++			sendProgress(socket, id, "resolve_username_request", {
++				{ "username", username },
++			});
++			self->session()->api().request(MTPcontacts_ResolveUsername(
++				MTP_flags(0),
++				MTP_string(username),
++				MTP_string()
++			)).done([self, finish](const MTPcontacts_ResolvedPeer &result) mutable {
++				if (!self || !self->session()) {
++					return;
++				}
++				result.match([&](const MTPDcontacts_resolvedPeer &data) {
++					self->session()->data().processUsers(data.vusers());
++					self->session()->data().processChats(data.vchats());
++					if (const auto peerId = peerFromMTP(data.vpeer())) {
++						finish(self->session()->data().peer(peerId));
++					} else {
++						finish(nullptr);
++					}
++				});
++			}).fail([self, socket, id](const MTP::Error &error) {
++				if (!self || !socket) {
++					return;
++				}
++				self->sendProgress(socket, id, "resolve_failed", {
++					{ "message", error.type() },
++				});
++				self->sendJson(socket, ErrorObject(id, error.type()));
++			}).send();
++			return;
++		}
++
++		auto userIdOk = false;
++		const auto userId = target.trimmed().toLongLong(&userIdOk);
++		if (userIdOk && userId > 0) {
++			if (const auto user = activeSession->data().userLoaded(UserId(userId))) {
++				finish(user);
++			} else {
++				sendJson(socket, ErrorObject(id,
++					"private user is not loaded; open this private chat in Kotatogram first"));
++			}
++			return;
++		}
++
++		const auto channelId = ChannelIdFromTarget(target);
++		if (channelId) {
++			sendProgress(socket, id, "resolve_channel_id", {
++				{ "channel_id", -(qint64(channelId->bare) + 1000000000000LL) },
++			});
++			if (const auto channel = activeSession->data().channelLoaded(*channelId)) {
++				finish(channel);
++				return;
++			}
++			self->session()->api().request(MTPchannels_GetChannels(
++				MTP_vector<MTPInputChannel>(1, MTP_inputChannel(
++					MTP_long(channelId->bare),
++					MTP_long(0)))
++			)).done([self, finish, channelId](const MTPmessages_Chats &result) mutable {
++				if (!self || !self->session()) {
++					return;
++				}
++				result.match([&](const auto &data) {
++					const auto peer = self->session()->data().processChats(data.vchats());
++					if (peer && peer->id == peerFromChannel(*channelId)) {
++						finish(peer);
++					} else {
++						finish(nullptr);
++					}
++				});
++			}).fail([self, socket, id](const MTP::Error &error) {
++				if (!self || !socket) {
++					return;
++				}
++				self->sendProgress(socket, id, "resolve_failed", {
++					{ "message", error.type() },
++				});
++				self->sendJson(socket, ErrorObject(id, error.type()));
++			}).send();
++			return;
++		}
++
++		const auto chatId = ChatIdFromTarget(target);
++		if (!chatId) {
++			sendProgress(socket, id, "resolve_failed", {
++				{ "target", target },
++				{ "message", "invalid target format" },
++			});
++			sendJson(socket, ErrorObject(
++				id,
++				"target must be a username, private channel link, group id, -100... channel id, or saved"));
++			return;
++		}
++		sendProgress(socket, id, "resolve_group_id", {
++			{ "chat_id", -qint64(chatId->bare) },
++		});
++		if (const auto chat = activeSession->data().chatLoaded(*chatId)) {
++			finish(chat);
++			return;
++		}
++		self->session()->api().request(MTPmessages_GetChats(
++			MTP_vector<MTPlong>(1, MTP_long(chatId->bare))
++		)).done([self, finish, chatId](const MTPmessages_Chats &result) mutable {
++			if (!self || !self->session()) {
++				return;
++			}
++			result.match([&](const auto &data) {
++				const auto peer = self->session()->data().processChats(data.vchats());
++				if (peer && peer->id == peerFromChat(*chatId)) {
++					finish(peer);
++				} else {
++					finish(nullptr);
++				}
++			});
++		}).fail([self, socket, id](const MTP::Error &error) {
++			if (!self || !socket) {
++				return;
++			}
++			self->sendProgress(socket, id, "resolve_failed", {
++				{ "message", error.type() },
++			});
++			self->sendJson(socket, ErrorObject(id, error.type()));
++		}).send();
++	}
++
++	void sendPrivateReply(
++			QPointer<QTcpSocket> socket,
++			const QString &id,
++			not_null<PeerData*> peer,
++			const QJsonObject &request) {
++		auto randomIdOk = false;
++		const auto randomId = request.value("random_id")
++			.toString().toULongLong(&randomIdOk);
++		const auto text = request.value("message").toString();
++		if (!peer->isUser()
++			|| peer->isSelf()
++			|| !randomIdOk
++			|| !randomId
++			|| text.trimmed().isEmpty()) {
++			sendJson(socket, ErrorObject(id,
++				"private user, message and random_id are required"));
++			return;
++		}
++		const auto self = QPointer<BridgeServer>(this);
++		session()->api().request(MTPmessages_SendMessage(
++			MTP_flags(MTPmessages_SendMessage::Flags(0)),
++			peer->input(),
++			MTPInputReplyTo(),
++			MTP_string(text),
++			MTP_long(randomId),
++			MTPReplyMarkup(),
++			MTP_vector<MTPMessageEntity>(),
++			MTP_int(0),
++			MTP_int(0),
++			MTP_inputPeerEmpty(),
++			MTPInputQuickReplyShortcut(),
++			MTP_long(0),
++			MTP_long(0),
++			MTPSuggestedPost(),
++			MTPInputRichMessage()
++		)).done([self, socket, id](const MTPUpdates &updates) {
++			if (self && socket && self->session()) {
++				self->session()->api().applyUpdates(updates);
++				self->sendJson(socket, {
++					{ "event", "result" }, { "id", id }, { "status", "ok" },
++				});
++			}
++		}).fail([self, socket, id](const MTP::Error &error) {
++			if (self && socket) {
++				self->sendJson(socket, ErrorObject(id, error.type()));
++			}
++		}).handleFloodErrors().send();
++	}
++
++	void readHistory(
++			QPointer<QTcpSocket> socket,
++			const QString &id,
++			not_null<PeerData*> peer,
++			const QJsonObject &request) {
++		const auto self = QPointer<BridgeServer>(this);
++		const auto offsetId = request.value("offset_id").toInt();
++		session()->api().request(MTPmessages_GetHistory(
++			peer->input(),
++			MTP_int(offsetId),
++			MTP_int(offsetId ? 0 : request.value("before").toInt()),
++			MTP_int(0),
++			MTP_int(100),
++			MTP_int(0),
++			MTP_int(0),
++			MTP_long(0)
++		)).done([self, socket, id, peer](const MTPmessages_Messages &result) {
++			if (!self || !socket || !self->session()) {
++				return;
++			}
++			const auto collect = [&](const auto &data) {
++				self->session()->data().processUsers(data.vusers());
++				auto messages = QJsonArray();
++				auto nextOffset = 0;
++				auto oldest = 0;
++				for (const auto &entry : data.vmessages().v) {
++					entry.match([&](const MTPDmessage &message) {
++						const auto messageId = message.vid().v;
++						nextOffset = nextOffset ? qMin(nextOffset, messageId) : messageId;
++						const auto date = message.vdate().v;
++						oldest = oldest ? qMin(oldest, date) : date;
++						const auto from = message.vfrom_id();
++						const auto own = message.is_out()
++							|| (from && peerFromMTP(*from) == self->session()->userPeerId());
++						const auto senderId = from
++							? peerFromMTP(*from)
++							: peer->isUser()
++							? (own ? self->session()->userPeerId() : peer->id)
++							: PeerId();
++						const auto media = message.vmedia();
++						const auto sender = senderId
++							? self->session()->data().peer(senderId)->asUser()
++							: nullptr;
++						auto replyTo = 0;
++						const auto reply = message.vreply_to();
++						if (reply && reply->type() == mtpc_messageReplyHeader) {
++							const auto &header = reply->c_messageReplyHeader();
++							const auto replyPeer = header.vreply_to_peer_id();
++							if (!replyPeer || peerFromMTP(*replyPeer) == peer->id) {
++								const auto replyId = header.vreply_to_msg_id();
++								replyTo = replyId ? replyId->v : 0;
++							}
++						}
++						messages.append(QJsonObject{
++							{ "id", messageId },
++							{ "date", date },
++							{ "text", qs(message.vmessage()) },
++							{ "own", own },
++							{ "bot", sender && sender->isBot() },
++							{ "sender_id", senderId ? QString::number(senderId.value) : QString() },
++							{ "reply_to", replyTo },
++							{ "photo", media && media->type() == mtpc_messageMediaPhoto },
++						});
++					}, [&](const MTPDmessageService &message) {
++						const auto messageId = message.vid().v;
++						nextOffset = nextOffset ? qMin(nextOffset, messageId) : messageId;
++						const auto date = message.vdate().v;
++						oldest = oldest ? qMin(oldest, date) : date;
++					}, [&](const MTPDmessageEmpty &message) {
++						const auto messageId = message.vid().v;
++						nextOffset = nextOffset ? qMin(nextOffset, messageId) : messageId;
++					});
++				}
++				self->sendJson(socket, {
++					{ "event", "result" },
++					{ "id", id },
++					{ "status", "ok" },
++					{ "messages", messages },
++					{ "next_offset", nextOffset },
++					{ "oldest", oldest },
++					{ "empty", data.vmessages().v.isEmpty() },
++				});
++			};
++			result.match([&](const MTPDmessages_messages &data) {
++				collect(data);
++			}, [&](const MTPDmessages_messagesSlice &data) {
++				collect(data);
++			}, [&](const MTPDmessages_channelMessages &data) {
++				collect(data);
++			}, [&](const MTPDmessages_messagesNotModified &) {
++				self->sendJson(socket, ErrorObject(id, "unexpected cached history response"));
++			});
++		}).fail([self, socket, id](const MTP::Error &error) {
++			if (self && socket) {
++				self->sendJson(socket, ErrorObject(id, error.type()));
++			}
++		}).handleFloodErrors().send();
++	}
++
++	[[nodiscard]] QJsonObject StatusObject() const {
++		const auto activeSession = session();
++		const auto sessionAlive = activeSession != nullptr;
++		const auto loggedIn = sessionAlive
++			&& activeSession->userPeerId().value != 0;
++		const auto apiReady = loggedIn
++			&& activeSession->mtp().dcstate() == MTP::ConnectedState;
++		return {
++			{ "event", "status" },
++			{ "protocol", kProtocol },
++			{ "hooked", true },
++			{ "command_enabled", true },
++			{ "client_ready", true },
++			{ "session_alive", sessionAlive },
++			{ "logged_in", loggedIn },
++			{ "api_ready", apiReady },
++			{ "engine", "kotatogram-apiwrap" },
++			{ "client", "64gram" },
++			{ "pid", QCoreApplication::applicationPid() },
++		};
++	}
++
++	void sendJson(
++			QPointer<QTcpSocket> socket,
++			const QJsonObject &object) {
++		sendJson(socket.data(), object);
++	}
++
++	void sendProgress(
++			QPointer<QTcpSocket> socket,
++			const QString &id,
++			const QString &phase,
++			QJsonObject details) {
++		sendProgress(socket.data(), id, phase, std::move(details));
++	}
++
++	void sendJson(QTcpSocket *socket, const QJsonObject &object) {
++		if (socket && socket->state() == QAbstractSocket::ConnectedState) {
++			sendFrame(socket, 0x1, JsonBytes(object));
++		}
++	}
++
++	void sendProgress(
++			QTcpSocket *socket,
++			const QString &id,
++			const QString &phase,
++			QJsonObject details) {
++		details.insert("event", "progress");
++		details.insert("id", id);
++		details.insert("phase", phase);
++		sendJson(socket, details);
++	}
++
++	void sendFrame(QTcpSocket *socket, uchar opcode, const QByteArray &payload) {
++		if (payload.size() > kMaxFrameSize) {
++			socket->disconnectFromHost();
++			return;
++		}
++		auto frame = QByteArray();
++		frame.append(char(0x80 | opcode));
++		if (payload.size() <= 125) {
++			frame.append(char(payload.size()));
++		} else if (payload.size() <= 65535) {
++			frame.append(char(126));
++			frame.append(char((payload.size() >> 8) & 0xFF));
++			frame.append(char(payload.size() & 0xFF));
++		} else {
++			frame.append(char(127));
++			for (auto shift = 56; shift >= 0; shift -= 8) {
++				frame.append(char((quint64(payload.size()) >> shift) & 0xFF));
++			}
++		}
++		socket->write(frame + payload);
++	}
++
++	base::weak_ptr<Main::Session> _sessionLifetime;
++	QTcpServer _server;
++	QHash<QTcpSocket*, Connection> _connections;
++	QString _token;
++	QString _discoveryPath;
++};
++
++std::unique_ptr<BridgeServer> Bridge;
++
++} // namespace
++
++void RegisterWebview(
++		Main::Session *session,
++		Webview::Window *window,
++		QWidget *panel,
++		const QString &url,
++		const QString &botId,
++		bool botMenu) {
++	UnregisterWebview(window);
++	auto entry = std::make_shared<WebviewEntry>();
++	entry->id = QUuid::createUuid().toString(QUuid::WithoutBraces);
++	entry->session = base::make_weak(session);
++	entry->window = window;
++	entry->panel = panel;
++	entry->url = url;
++	entry->botId = botId;
++	entry->botMenu = botMenu;
++	Webviews.insert(window, std::move(entry));
++}
++
++void UnregisterWebview(Webview::Window *window) {
++	if (const auto entry = Webviews.take(window)) {
++		CancelWebviewEvals(entry, u"window_closed"_q, u"Mini app window closed"_q);
++	}
++}
++
++void WebviewNavigationStarted(Webview::Window *window) {
++	if (const auto entry = Webviews.value(window)) {
++		entry->ready = false;
++		CancelWebviewEvals(entry, u"page_navigated"_q, u"Page navigated during script execution"_q);
++	}
++}
++
++void WebviewNavigationDone(Webview::Window *window, bool success) {
++	if (const auto entry = Webviews.value(window)) {
++		entry->ready = success;
++	}
++}
++
++bool HandleWebviewMessage(
++		Webview::Window *window,
++		const QByteArray &message) {
++	const auto entry = Webviews.value(window);
++	if (!entry || !message.contains("\"checkin_eval\"")) {
++		return false;
++	}
++	const auto object = QJsonDocument::fromJson(message).object();
++	const auto token = object.value("checkin_eval").toString();
++	if (!entry->pending.contains(token)) {
++		return false;
++	}
++	auto result = object.value("payload").toObject();
++	if (message.size() > 2 * 1024 * 1024) {
++		result = EvalError(u"result_too_large"_q, u"Result exceeds the bridge size limit"_q);
++	} else if (result.value("status") == u"ok"_q) {
++		entry->url = result.value("url").toString(entry->url);
++		result.insert("url", PublicPageUrl(entry->url));
++	}
++	CompleteEval(entry, token, std::move(result));
++	return true;
++}
++
++void StartBridge(Main::Session *session) {
++	if (Bridge && Bridge->session() == session) {
++		return;
++	}
++	Bridge.reset();
++	Bridge = std::make_unique<BridgeServer>(session);
++	if (!Bridge->start()) {
++		Bridge.reset();
++	}
++}
++
++void StopBridge(Main::Session *session) {
++	if (Bridge && Bridge->session() == session) {
++		Bridge.reset();
++	}
++}
++
++} // namespace Checkin
+diff --git a/Telegram/SourceFiles/integration/checkin_bridge.h b/Telegram/SourceFiles/integration/checkin_bridge.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5176294481d08bc94b1a3a3e94aa1b3da8dfcc81
+--- /dev/null
++++ b/Telegram/SourceFiles/integration/checkin_bridge.h
+@@ -0,0 +1,39 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++class QWidget;
++
++namespace Webview {
++class Window;
++} // namespace Webview
++
++namespace Main {
++class Session;
++} // namespace Main
++
++namespace Checkin {
++
++void StartBridge(Main::Session *session);
++void StopBridge(Main::Session *session);
++
++void RegisterWebview(
++	Main::Session *session,
++	Webview::Window *window,
++	QWidget *panel,
++	const QString &url,
++	const QString &botId,
++	bool botMenu);
++void UnregisterWebview(Webview::Window *window);
++void WebviewNavigationStarted(Webview::Window *window);
++void WebviewNavigationDone(Webview::Window *window, bool success);
++[[nodiscard]] bool HandleWebviewMessage(
++	Webview::Window *window,
++	const QByteArray &message);
++
++} // namespace Checkin
+diff --git a/Telegram/SourceFiles/main/main_session.cpp b/Telegram/SourceFiles/main/main_session.cpp
+index 6c4c6f569b74fac89cdb09b325a215d9dfb34ba8..87a5d710f262d2535caa3c4b8c7649937386db82 100644
+--- a/Telegram/SourceFiles/main/main_session.cpp
++++ b/Telegram/SourceFiles/main/main_session.cpp
+@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "main/main_session.h"
+ 
++#include "integration/checkin_bridge.h"
++
+ #include "apiwrap.h"
+ #include "api/api_peer_colors.h"
+ #include "api/api_updates.h"
+@@ -279,6 +281,7 @@ Session::Session(
+ 	) | rpl::on_next([=] {
+ 		appConfigRefreshed();
+ 	}, _lifetime);
++	Checkin::StartBridge(this);
+ }
+ 
+ void Session::appConfigRefreshed() {
+@@ -331,6 +334,7 @@ void Session::finishLogout() {
+ }
+ 
+ Session::~Session() {
++	Checkin::StopBridge(this);
+ 	Wallet::CloseWallet(this);
+ 	unlockTerms();
+ 	data().clear();
+diff --git a/Telegram/SourceFiles/settings/sections/settings_active_sessions.cpp b/Telegram/SourceFiles/settings/sections/settings_active_sessions.cpp
+index 27616cbf6f76c2df1efd9e8462234839d346abd8..07041b421a1dc3c836f0d405ce03cdd1a2dca6e5 100644
+--- a/Telegram/SourceFiles/settings/sections/settings_active_sessions.cpp
++++ b/Telegram/SourceFiles/settings/sections/settings_active_sessions.cpp
+@@ -722,6 +722,8 @@ SessionsContent::SessionsContent(
+ }
+ 
+ void SessionsContent::setupContent() {
++	setProperty("kotato_devices_loading", true);
++	setProperty("kotato_devices_loaded", false);
+ 	_inner->resize(width(), st::noContactsHeight);
+ 
+ 	_inner->heightValue(
+@@ -750,6 +752,8 @@ void SessionsContent::setupContent() {
+ 
+ 	_loading.changes(
+ 	) | rpl::on_next([=](bool value) {
++		setProperty("kotato_devices_loading", value);
++		setProperty("kotato_devices_loaded", !value);
+ 		_inner->setVisible(!value);
+ 	}, lifetime());
+ 
+@@ -764,6 +768,14 @@ void SessionsContent::setupContent() {
+ 
+ void SessionsContent::parse(const Api::Authorizations::List &list) {
+ 	if (list.empty()) {
++		// An empty list can be the result of a completed request or a
++		// temporary RPC failure.  Keep the page usable and let the periodic
++		// poll retry; the bridge still rejects total=0 as not ready.
++		_data = Full();
++		_loading = false;
++		_inner->setVisible(true);
++		_shortPollTimer.callOnce(kShortPollTimeout);
++		update();
+ 		return;
+ 	}
+ 	_data = Full();
+diff --git a/Telegram/SourceFiles/storage/file_upload.cpp b/Telegram/SourceFiles/storage/file_upload.cpp
+index 649e005d0dd9e1a8f902f4f03d701f52b97db3d0..b704f654c1f0078158a7eaeab65325a2894e5fd3 100644
+--- a/Telegram/SourceFiles/storage/file_upload.cpp
++++ b/Telegram/SourceFiles/storage/file_upload.cpp
+@@ -191,7 +191,8 @@ Uploader::Uploader(not_null<ApiWrap*> api)
+ 			_api->sendUploadedPhoto(
+ 				data.fullId,
+ 				std::move(data.info),
+-				data.options);
++				data.options,
++				std::move(data.done));
+ 		}
+ 	}, _lifetime);
+ 
+@@ -630,6 +631,9 @@ void Uploader::failed(FullMsgId itemId) {
+ }
+ 
+ void Uploader::notifyFailed(const Entry &entry) {
++	if (entry.file->done) {
++		entry.file->done(false);
++	}
+ 	const auto type = entry.file->type;
+ 	if (type == SendMediaType::Photo) {
+ 		_photoFailed.fire_copy(entry.itemId);
+@@ -1155,6 +1159,7 @@ void Uploader::finishFront() {
+ 				.attachedStickers = attachedStickers,
+ 			},
+ 			.options = options,
++			.done = std::move(entry.file->done),
+ 			.edit = edit,
+ 		};
+ 		const auto i = _videoWaitingCover.find(entry.itemId);
+diff --git a/Telegram/SourceFiles/storage/file_upload.h b/Telegram/SourceFiles/storage/file_upload.h
+index 5173ce47758f12e3cad87bcc1467e6399e590491..15e8a74314338e55f083e913748eef541f7d83a1 100644
+--- a/Telegram/SourceFiles/storage/file_upload.h
++++ b/Telegram/SourceFiles/storage/file_upload.h
+@@ -33,6 +33,7 @@ struct UploadedMedia {
+ 	FullMsgId fullId;
+ 	Api::RemoteFileInfo info;
+ 	Api::SendOptions options;
++	Fn<void(bool)> done;
+ 	bool edit = false;
+ };
+ 
+diff --git a/Telegram/SourceFiles/storage/localimageloader.cpp b/Telegram/SourceFiles/storage/localimageloader.cpp
+index 9f0ce42b45bd61722bf790689873b990ce790483..3c3afef301b1714a15e0b4776e9364600e7d2842 100644
+--- a/Telegram/SourceFiles/storage/localimageloader.cpp
++++ b/Telegram/SourceFiles/storage/localimageloader.cpp
+@@ -469,7 +469,8 @@ FilePrepareResult::FilePrepareResult(FilePrepareDescriptor &&descriptor)
+ , album(std::move(descriptor.album))
+ , type(descriptor.type)
+ , caption(std::move(descriptor.caption))
+-, spoiler(descriptor.spoiler) {
++, spoiler(descriptor.spoiler)
++, done(std::move(descriptor.done)) {
+ }
+ 
+ void FilePrepareResult::setFileData(const QByteArray &filedata) {
+@@ -524,7 +525,8 @@ FileLoadTask::FileLoadTask(Args &&args)
+ , _sendLargePhotos(args.sendLargePhotos)
+ , _animationJob(std::move(args.animationJob))
+ , _animationAsGif(args.animationAsGif)
+-, _archive(std::move(args.archive)) {
++, _archive(std::move(args.archive))
++, _done(std::move(args.done)) {
+ 	Expects(_to.options.scheduled
+ 		|| _to.options.shortcutId
+ 		|| !_to.replaceMediaOf
+@@ -724,6 +726,7 @@ void FileLoadTask::process(ProcessArgs &&args) {
+ 		.caption = _caption,
+ 		.spoiler = _spoiler,
+ 		.album = _album,
++		.done = std::move(_done),
+ 	});
+ 	if (const auto cover = _videoCover.get()) {
+ 		cover->process();
+@@ -1256,6 +1259,9 @@ void FileLoadTask::finish() {
+ 	}
+ 	const auto premium = session->user()->isPremium();
+ 	if (!_result || !_result->filesize || _result->filesize < 0) {
++		if (_result && _result->done) {
++			_result->done(false);
++		}
+ 		Ui::show(
+ 			Ui::MakeInformBox((_result && _result->archive)
+ 				? tr::lng_folder_archive_failed(tr::now)
+diff --git a/Telegram/SourceFiles/storage/localimageloader.h b/Telegram/SourceFiles/storage/localimageloader.h
+index cfdf731560f6609920012e1887eb7c16c835c5cb..f09ca0423ef3a20f33ad6b41783a51d3a68715e2 100644
+--- a/Telegram/SourceFiles/storage/localimageloader.h
++++ b/Telegram/SourceFiles/storage/localimageloader.h
+@@ -183,6 +183,7 @@ struct FilePrepareDescriptor {
+ 	TextWithTags caption;
+ 	bool spoiler = false;
+ 	std::shared_ptr<SendingAlbum> album;
++	Fn<void(bool)> done;
+ };
+ struct FilePrepareResult {
+ 	explicit FilePrepareResult(FilePrepareDescriptor &&descriptor);
+@@ -219,6 +220,7 @@ struct FilePrepareResult {
+ 	PreparedPhotoThumbs photoThumbs;
+ 	TextWithTags caption;
+ 	bool spoiler = false;
++	Fn<void(bool)> done;
+ 	bool forceFile = false;
+ 	std::shared_ptr<Media::Encode::VideoSource> videoSource;
+ 	crl::time videoCoverOffset = 0;
+@@ -273,6 +275,7 @@ public:
+ 		std::shared_ptr<Ui::PreparedFileArchive> archive;
+ 		uint64 idOverride = 0;
+ 		QString displayName;
++		Fn<void(bool)> done;
+ 	};
+ 
+ 	struct VoiceArgs {
+@@ -346,6 +349,7 @@ private:
+ 	std::shared_ptr<Media::Encode::Job> _animationJob;
+ 	bool _animationAsGif = true;
+ 	std::shared_ptr<Ui::PreparedFileArchive> _archive;
++	Fn<void(bool)> _done;
+ 
+ 	std::shared_ptr<FilePrepareResult> _result;
+ 
+diff --git a/Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.cpp b/Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.cpp
+index af3231d42d815d5a8d6543e4758f0c6c7553dc6e..bb6a40fc7b75347e97138c5ff629aedfec31499f 100644
+--- a/Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.cpp
++++ b/Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "ui/chat/attach/attach_bot_webview.h"
++#include "integration/checkin_bridge.h"
+ 
+ #include "ui/chat/attach/attach_bot_downloads.h"
+ #include "ui/chat/attach/attach_bot_webview_linux_shell.h"
+@@ -1230,6 +1231,9 @@ Panel::Progress::Progress(QWidget *parent, Fn<QRect()> rect)
+ 
+ Panel::Panel(Args &&args)
+ : _storageId(args.storageId)
++, _checkinSession(args.checkinSession)
++, _checkinBotId(std::move(args.checkinBotId))
++, _checkinBotMenu(args.checkinBotMenu)
+ , _delegate(args.delegate)
+ , _externalShell(UseExternalBotWebApps())
+ , _menuButtons(args.menuButtons)
+@@ -2272,6 +2276,10 @@ bool Panel::createWebview(const Webview::ThemeParams &params) {
+ 	if (!raw->widget()) {
+ 		return false;
+ 	}
++	if (const auto session = _checkinSession) {
++		Checkin::RegisterWebview(session, raw, _widget.get(), _externalUrl, _checkinBotId, _checkinBotMenu);
++		_webview->lifetime.add([=] { Checkin::UnregisterWebview(raw); });
++	}
+ 
+ #if !defined Q_OS_WIN && !defined Q_OS_MAC
+ 	if (!_externalShell) {
+@@ -2355,6 +2363,9 @@ bool Panel::createWebview(const Webview::ThemeParams &params) {
+ 		const auto bytes = QByteArray::fromRawData(
+ 			message.text.data(),
+ 			int(message.text.size()));
++		if (Checkin::HandleWebviewMessage(raw, bytes)) {
++			return;
++		}
+ 		const auto parsed = ParseNativeMessage(
+ 			bytes,
+ 			QString::fromStdString(message.sourceUrl),
+@@ -2543,9 +2554,11 @@ bool Panel::createWebview(const Webview::ThemeParams &params) {
+ 		return true;
+ 	});
+ 	raw->setNavigationStartHandler([=] {
++		Checkin::WebviewNavigationStarted(raw);
+ 		showWebviewProgress();
+ 	});
+ 	raw->setNavigationDoneHandler([=](bool success) {
++		Checkin::WebviewNavigationDone(raw, success);
+ 		hideWebviewProgress();
+ 		if (_externalShell && !_externalShellBootstrapped) {
+ 			if (!success) {
+diff --git a/Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.h b/Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.h
+index 6d75054ec93c70389182938cf35b9f8a32380aea..17cd4ac95116c65733937283aea89bd24ee81935 100644
+--- a/Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.h
++++ b/Telegram/SourceFiles/ui/chat/attach/attach_bot_webview.h
+@@ -24,6 +24,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ class QJsonObject;
+ class QJsonValue;
+ 
++namespace Main {
++class Session;
++} // namespace Main
++
+ namespace Ui {
+ class FlatLabel;
+ class BoxContent;
+@@ -155,6 +159,9 @@ struct Args {
+ 	bool sameOrigin = false;
+ 	bool allowClipboardRead = false;
+ 	rpl::producer<DownloadsProgress> downloadsProgress;
++	Main::Session *checkinSession = nullptr;
++	QString checkinBotId;
++	bool checkinBotMenu = false;
+ };
+ 
+ class Panel final : public base::has_weak_ptr {
+@@ -331,6 +338,9 @@ private:
+ 	void layoutButtons();
+ 
+ 	Webview::StorageId _storageId;
++	Main::Session *_checkinSession = nullptr;
++	QString _checkinBotId;
++	bool _checkinBotMenu = false;
+ 	const not_null<Delegate*> _delegate;
+ 	QString _externalUrl;
+ 	QString _externalTitle;
+diff --git a/Telegram/cmake/checkin_cached_dependencies.cmake b/Telegram/cmake/checkin_cached_dependencies.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..19a7b86dc694eb17b6dc8b6f427c5fe7fe46dee9
+--- /dev/null
++++ b/Telegram/cmake/checkin_cached_dependencies.cmake
+@@ -0,0 +1,35 @@
++function(checkin_link_cached_dependencies)
++    if (NOT WIN32 OR DESKTOP_APP_USE_PACKAGED)
++        return()
++    endif()
++    set(ffmpeg_cached "${libs_loc}/ffmpeg-64gram")
++    if (EXISTS "${ffmpeg_cached}/libavcodec/avcodec.lib")
++        set_property(TARGET external_ffmpeg PROPERTY
++            INTERFACE_INCLUDE_DIRECTORIES "${ffmpeg_cached}")
++        get_target_property(ffmpeg_links external_ffmpeg INTERFACE_LINK_LIBRARIES)
++        string(REPLACE "${libs_loc}/ffmpeg/" "${ffmpeg_cached}/" ffmpeg_links "${ffmpeg_links}")
++        set_property(TARGET external_ffmpeg PROPERTY INTERFACE_LINK_LIBRARIES "${ffmpeg_links}")
++    endif()
++    set(webrtc_cached "${libs_loc}/tg_owt-64gram")
++    if (EXISTS "${webrtc_cached}/out/Release/tg_owt.lib")
++        foreach(webrtc_property INTERFACE_INCLUDE_DIRECTORIES INTERFACE_LINK_LIBRARIES)
++            get_target_property(webrtc_value external_webrtc ${webrtc_property})
++            string(REPLACE "${libs_loc}/tg_owt/" "${webrtc_cached}/" webrtc_value "${webrtc_value}")
++            set_property(TARGET external_webrtc PROPERTY ${webrtc_property} "${webrtc_value}")
++        endforeach()
++    endif()
++    if (QT_VERSION_MAJOR EQUAL 5)
++        get_target_property(qt_gui_features Qt5::Gui INTERFACE_QT_ENABLED_FEATURES)
++        if (vulkan IN_LIST qt_gui_features)
++            target_link_libraries(external_qt INTERFACE
++                "${qt_loc}/lib/Qt5VulkanSupport.lib")
++        endif()
++    endif()
++    set(de265_library "${libs_loc}/libde265/libde265/$<IF:$<CONFIG:Debug>,Debug,Release>/libde265.lib")
++    if (TARGET external_qt_static_plugins_kimageformats)
++        target_link_libraries(external_qt_static_plugins_kimageformats PRIVATE
++            "${de265_library}")
++    endif()
++endfunction()
++
++cmake_language(DEFER CALL checkin_link_cached_dependencies)

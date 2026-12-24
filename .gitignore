@@ -1,0 +1,26 @@
+/target/
+/build-tmp/
+/bin/
+/dist/
+/node_modules/
+/legacy-data/
+/.uia-temp/
+
+# Independent client checkouts and downloaded build dependencies.
+/64gram/
+/kotatogram-desktop/
+/oxigram/
+/veygram/
+/unigram-bridge/
+/Libraries/
+/ThirdParty/
+
+# Local account data, bridge discovery tokens and generated files.
+tdata/
+*.session
+*.session-journal
+kotatogram-bridge-*.json
+.env
+.env.*
+__pycache__/
+*.pyc
